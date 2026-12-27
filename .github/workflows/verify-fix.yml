@@ -1,0 +1,117 @@
+name: Check direct seeks before and after playback cleanup
+on:
+  push:
+    branches: ['verify/scene-seek-39-b']
+permissions:
+  contents: read
+  actions: read
+env:
+  PLAYWRIGHT_NO_UA_PLATFORM: '1'
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/kitionai/kit-ci:playwright-1.59.1
+      options: --ipc=host
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: kition-scene
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/download-artifact@v8
+        with:
+          repository: KitionAI/kition-scene
+          run-id: 52108803581
+          artifact-ids: 17976925217
+          github-token: ${{ github.token }}
+          path: kition-scene
+          merge-multiple: true
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.9
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.22.1"
+      - name: Install pinned dependencies
+        run: pnpm --dir kition-scene/web install --frozen-lockfile
+      - name: Exercise the new case before the fix
+        shell: bash
+        working-directory: kition-scene/web
+        run: |
+          test -d public/engine
+          git show HEAD~2:web/src/Timeline.tsx > src/Timeline.tsx
+          if node tests/playback-seek.mjs ${{ matrix.browser }} 2>&1 | tee "$RUNNER_TEMP/before"; then
+            echo 'Expected a scrub to snap back or a typed frame to be overwritten'
+            exit 1
+          fi
+          grep -F 'editor single click expected 1, got 18' "$RUNNER_TEMP/before"
+          grep -F 'viewer single click expected 1, got 18' "$RUNNER_TEMP/before"
+          grep -F 'typed frame expected 12' "$RUNNER_TEMP/before"
+          grep -F 'confirm current frame expected 18, got 18, playing=true' "$RUNNER_TEMP/before"
+      - name: Verify manual seeks with a fixed playback clock
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: kition-scene/web
+        run: |
+          git show HEAD~1:web/src/Timeline.tsx > src/Timeline.tsx
+          git diff --exit-code
+          pnpm run typecheck
+          node tests/playback-seek.mjs ${{ matrix.browser }}
+
+      - name: Unmodified viewer suite
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: kition-scene/web
+        run: node tests/viewer.mjs ${{ matrix.browser }}
+      - name: Unmodified fields suite
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: kition-scene/web
+        run: node tests/fields.mjs ${{ matrix.browser }}
+      - name: Unmodified first-ten-minutes suite
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: kition-scene/web
+        run: node tests/first-ten-minutes.mjs ${{ matrix.browser }}
+
+  checks-on-change:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: kition-scene
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: KitionAI/kition-sdk
+          ref: 5d3980fff1e238f7a2280719bd6092edadfb6d13
+          path: kition-sdk
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.22.1"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting and unchanged assertions on this PR
+        working-directory: kition-scene
+        shell: bash
+        run: |
+          git diff --check HEAD~3 HEAD~1
+          test "$(git rev-parse HEAD~3)" = 926f0c92ceb66e91d7e17a0516546dc5893ffc47
+          test -z "$(git diff --name-only HEAD~3 HEAD~1 -- .github)"
+          git diff HEAD~3 HEAD~1
+          cargo fmt --all -- --check
+          node --check web/tests/playback-seek.mjs
+          npm install --prefix "$RUNNER_TEMP/verify" --ignore-scripts --no-audit --no-fund yaml@2.9.1
+          ln -s "$RUNNER_TEMP/verify/node_modules" ../kition-sdk/node_modules
+          node ../kition-sdk/tools/check-steps.mjs --repo .
+          node ../kition-sdk/tools/check-expected.mjs HEAD~3..HEAD~1
